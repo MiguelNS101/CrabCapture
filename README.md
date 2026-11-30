@@ -93,29 +93,3 @@ Feito para jogar consoles (Nintendo Switch, PS5, PS2, retrô etc.) direto na tel
    # Compilar binário standalone otimizado (sem janela de console)
    cargo build --release
    ```
-
----
-
-## Como publicar uma nova versão (GitHub Releases)
-
-O workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) compila e publica os 4 assets soltos diretamente no GitHub Releases (sem `.zip`):
-- `capture-viewer.exe`
-- `libmpv-2.dll`
-- `capture-viewer.exe.sha256`
-- `libmpv-2.dll.sha256`
-
-Além disso, o CI injeta `CAPTURE_VIEWER_REPO=${{ github.repository }}` automaticamente na compilação e valida que a tag coincide com `Cargo.toml`.
-
-1. Atualize `version = "0.1.0"` em `Cargo.toml` (e, opcionalmente, o campo `repository` para seu `owner/repo` real).
-2. Faça commit das alterações:
-   ```powershell
-   git add Cargo.toml Cargo.lock
-   git commit -m "chore: release v0.1.0"
-   git push origin main
-   ```
-3. Crie e envie a tag correspondente:
-   ```powershell
-   git tag v0.1.0
-   git push origin v0.1.0
-   ```
-4. Aguarde a conclusão do workflow **Release Windows Standalone** na aba **Actions**. Você também pode testar o build manualmente sem publicar Release executando o workflow via **Run workflow** (`workflow_dispatch`).
