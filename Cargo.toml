@@ -1,0 +1,53 @@
+[package]
+name = "capture-viewer"
+version = "0.1.0"
+edition = "2021"
+description = "Native low-latency Windows capture card viewer powered by Rust and libmpv"
+# Substitua OWNER/capture-viewer pelo repositório real no GitHub (ou defina CAPTURE_VIEWER_REPO no build).
+repository = "https://github.com/OWNER/capture-viewer"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+cpal = "0.15"
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
+glow = "0.14"
+image = { version = "0.25", default-features = false, features = ["png"] }
+libmpv2 = { version = "5", features = ["render"] }
+mp4 = "0.14"
+ringbuf = "0.4"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_OpenGL",
+    "Win32_Media_Audio",
+    "Win32_Media_DirectShow",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_SystemInformation",
+    "Win32_System_Variant",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

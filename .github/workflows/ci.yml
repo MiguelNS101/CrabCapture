@@ -1,0 +1,101 @@
+name: CI Windows
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check-and-test:
+    name: Check & Test (Windows MSVC x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Prepare mpv-dev-x86_64 and generate mpv.lib
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $headers = @{
+            "User-Agent" = "capture-viewer-ci"
+            "Accept"     = "application/vnd.github+json"
+          }
+          if ($env:GH_TOKEN) {
+            $headers["Authorization"] = "Bearer $($env:GH_TOKEN)"
+          }
+
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $headers
+          $asset = $release.assets | Where-Object {
+            $_.name -match '^mpv-dev-x86_64-[0-9].*\.7z$' -and $_.name -notmatch 'v3'
+          } | Select-Object -First 1
+
+          if (-not $asset) {
+            Write-Error "Nenhum asset mpv-dev-x86_64 (sem -v3) encontrado."
+            exit 1
+          }
+
+          New-Item -ItemType Directory -Force -Path "vendor/mpv" | Out-Null
+          $archivePath = Join-Path $env:RUNNER_TEMP $asset.name
+          Invoke-WebRequest -Uri $asset.browser_download_url -Headers $headers -OutFile $archivePath
+
+          7z x $archivePath "-ovendor/mpv" -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $dllFile = Get-ChildItem -Path "vendor/mpv" -Recurse -Filter "libmpv-2.dll" -File | Select-Object -First 1
+          if (-not $dllFile) { Write-Error "libmpv-2.dll não encontrada."; exit 1 }
+          $dllDest = Join-Path (Resolve-Path "vendor/mpv") "libmpv-2.dll"
+          if ($dllFile.FullName -ne $dllDest) {
+            Copy-Item -Force $dllFile.FullName $dllDest
+          }
+
+          $defFile = Get-ChildItem -Path "vendor/mpv" -Recurse -Include "mpv.def","libmpv-2.def" -File | Select-Object -First 1
+          if ($defFile) {
+            $defPath = $defFile.FullName
+          } else {
+            $defPath = Join-Path (Resolve-Path "vendor/mpv") "mpv.def"
+            $exports = & dumpbin /nologo /exports $dllDest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $symbols = New-Object System.Collections.Generic.List[string]
+            foreach ($line in $exports) {
+              if ($line -match '^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(mpv_[A-Za-z0-9_]+)') {
+                $symbols.Add("    $($Matches[1])")
+              }
+            }
+            $defContent = @("LIBRARY libmpv-2.dll", "EXPORTS") + $symbols
+            [System.IO.File]::WriteAllLines($defPath, $defContent, [System.Text.UTF8Encoding]::new($false))
+          }
+
+          $libOut = Join-Path (Resolve-Path "vendor/mpv") "mpv.lib"
+          & lib.exe /nologo "/def:$defPath" "/name:libmpv-2.dll" "/out:$libOut" /machine:x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path $libOut)) { Write-Error "vendor/mpv/mpv.lib ausente."; exit 1 }
+
+      - name: Run cargo check and cargo test
+        env:
+          MPV_LIB_DIR: ${{ github.workspace }}\vendor\mpv
+        run: |
+          cargo check --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

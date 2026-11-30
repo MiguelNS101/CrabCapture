@@ -1,0 +1,202 @@
+name: Release Windows Standalone
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build & Publish Windows x64 Standalone
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $inPackage = $false
+          $cargoVersion = $null
+          foreach ($line in Get-Content -Path "Cargo.toml") {
+            if ($line -match '^\s*\[(.+)\]\s*$') {
+              $inPackage = ($Matches[1].Trim() -eq "package")
+              continue
+            }
+            if ($inPackage -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
+              $cargoVersion = $Matches[1].Trim()
+              break
+            }
+          }
+
+          if (-not $cargoVersion) {
+            Write-Error "Não foi possível ler [package].version em Cargo.toml."
+            exit 1
+          }
+
+          $expectedTag = "v$cargoVersion"
+          $actualTag = $env:GITHUB_REF_NAME
+          Write-Host "Tag: $actualTag | Cargo.toml: $expectedTag"
+          if ($actualTag -ne $expectedTag) {
+            Write-Error "Divergência de versão: a tag '$actualTag' deve corresponder exatamente a '$expectedTag' em Cargo.toml para evitar loop no auto-updater."
+            exit 1
+          }
+
+      - name: Install Rust stable (MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Download mpv-dev-x86_64 (universal x64) and generate mpv.lib
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $headers = @{
+            "User-Agent" = "capture-viewer-release-ci"
+            "Accept"     = "application/vnd.github+json"
+          }
+          if ($env:GH_TOKEN) {
+            $headers["Authorization"] = "Bearer $($env:GH_TOKEN)"
+          }
+
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $headers
+          $asset = $release.assets | Where-Object {
+            $_.name -match '^mpv-dev-x86_64-[0-9].*\.7z$' -and $_.name -notmatch 'v3'
+          } | Select-Object -First 1
+
+          if (-not $asset) {
+            Write-Error "Nenhum asset mpv-dev-x86_64 (sem -v3) encontrado no release mais recente de shinchiro/mpv-winbuild-cmake."
+            exit 1
+          }
+
+          Write-Host "Baixando $($asset.name)..."
+          New-Item -ItemType Directory -Force -Path "vendor/mpv" | Out-Null
+          $archivePath = Join-Path $env:RUNNER_TEMP $asset.name
+          Invoke-WebRequest -Uri $asset.browser_download_url -Headers $headers -OutFile $archivePath
+
+          7z x $archivePath "-ovendor/mpv" -y
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Falha ao extrair $archivePath com 7z."
+            exit $LASTEXITCODE
+          }
+
+          $dllFile = Get-ChildItem -Path "vendor/mpv" -Recurse -Filter "libmpv-2.dll" -File | Select-Object -First 1
+          if (-not $dllFile) {
+            Write-Error "libmpv-2.dll não encontrada após extração em vendor/mpv."
+            exit 1
+          }
+          $dllDest = Join-Path (Resolve-Path "vendor/mpv") "libmpv-2.dll"
+          if ($dllFile.FullName -ne $dllDest) {
+            Copy-Item -Force $dllFile.FullName $dllDest
+          }
+
+          $defFile = Get-ChildItem -Path "vendor/mpv" -Recurse -Include "mpv.def","libmpv-2.def" -File | Select-Object -First 1
+          $defPath = $null
+          if ($defFile) {
+            $defPath = $defFile.FullName
+            Write-Host "Usando arquivo .def encontrado: $defPath"
+          } else {
+            Write-Host "Nenhum arquivo .def encontrado no pacote; gerando vendor/mpv/mpv.def via dumpbin /exports..."
+            $defPath = Join-Path (Resolve-Path "vendor/mpv") "mpv.def"
+            $exports = & dumpbin /nologo /exports $dllDest
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "dumpbin /exports falhou ao inspecionar $dllDest."
+              exit $LASTEXITCODE
+            }
+            $symbols = New-Object System.Collections.Generic.List[string]
+            foreach ($line in $exports) {
+              if ($line -match '^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(mpv_[A-Za-z0-9_]+)') {
+                $symbols.Add("    $($Matches[1])")
+              }
+            }
+            if ($symbols.Count -eq 0) {
+              Write-Error "Nenhum símbolo mpv_* encontrado na tabela de exports da libmpv-2.dll."
+              exit 1
+            }
+            $defContent = @("LIBRARY libmpv-2.dll", "EXPORTS") + $symbols
+            [System.IO.File]::WriteAllLines($defPath, $defContent, [System.Text.UTF8Encoding]::new($false))
+          }
+
+          $libOut = Join-Path (Resolve-Path "vendor/mpv") "mpv.lib"
+          & lib.exe /nologo "/def:$defPath" "/name:libmpv-2.dll" "/out:$libOut" /machine:x64
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "lib.exe falhou ao gerar vendor/mpv/mpv.lib."
+            exit $LASTEXITCODE
+          }
+
+          if (-not (Test-Path $libOut)) {
+            Write-Error "vendor/mpv/mpv.lib não foi gerado."
+            exit 1
+          }
+          if (-not (Test-Path $dllDest)) {
+            Write-Error "vendor/mpv/libmpv-2.dll não encontrado."
+            exit 1
+          }
+          Write-Host "OK: mpv.lib e libmpv-2.dll prontos em vendor/mpv."
+
+      - name: Run unit tests and build release binary
+        env:
+          MPV_LIB_DIR: ${{ github.workspace }}\vendor\mpv
+          CAPTURE_VIEWER_REPO: ${{ github.repository }}
+        run: |
+          cargo test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Prepare loose standalone assets and SHA-256 checksums in dist/
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path "dist") {
+            Remove-Item -Recurse -Force "dist"
+          }
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+
+          $exeSrc = "target/release/capture-viewer.exe"
+          $dllSrc = "vendor/mpv/libmpv-2.dll"
+          if (-not (Test-Path $exeSrc)) { Write-Error "Binário não encontrado: $exeSrc"; exit 1 }
+          if (-not (Test-Path $dllSrc)) { Write-Error "DLL não encontrada: $dllSrc"; exit 1 }
+
+          Copy-Item -Force $exeSrc "dist/capture-viewer.exe"
+          Copy-Item -Force $dllSrc "dist/libmpv-2.dll"
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $exeHash = (Get-FileHash -Algorithm SHA256 -Path "dist/capture-viewer.exe").Hash.ToLowerInvariant()
+          $dllHash = (Get-FileHash -Algorithm SHA256 -Path "dist/libmpv-2.dll").Hash.ToLowerInvariant()
+
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist") "capture-viewer.exe.sha256"), "$exeHash  capture-viewer.exe`n", $utf8NoBom)
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist") "libmpv-2.dll.sha256"), "$dllHash  libmpv-2.dll`n", $utf8NoBom)
+
+          Get-ChildItem -Path "dist" | Format-Table Name, Length -AutoSize
+
+      - name: Publish GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*
+
+      - name: Upload workflow artifact (on manual dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: capture-viewer-windows-x64
+          path: dist/*
+          if-no-files-found: error

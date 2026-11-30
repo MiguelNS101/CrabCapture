@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Windows debug symbols
+*.pdb
+
+# Local portable configuration
+config.json
+
+# External libmpv binaries, import libraries, and vendored dev SDKs
+libmpv-2.dll
+mpv.lib
+vendor/
+mpv-dev-*.7z
+
+# IDE and editor temporary files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.suo
+*.user
+
+# OS metadata
+Thumbs.db
+Desktop.ini
+.DS_Store
