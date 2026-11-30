@@ -2,9 +2,8 @@
 name = "capture-viewer"
 version = "0.1.0"
 edition = "2021"
-description = "Native low-latency Windows capture card viewer powered by Rust and libmpv"
-# Substitua OWNER/capture-viewer pelo repositório real no GitHub (ou defina CAPTURE_VIEWER_REPO no build).
-repository = "https://github.com/OWNER/capture-viewer"
+description = "CrabCapture — Native low-latency Windows capture card viewer powered by Rust and libmpv"
+repository = "https://github.com/MiguelNS101/CrabCapture"
 
 [dependencies]
 anyhow = "1"

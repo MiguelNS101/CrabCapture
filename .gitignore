@@ -7,6 +7,7 @@
 
 # Local portable configuration
 config.json
+config.json.bak
 
 # External libmpv binaries, import libraries, and vendored dev SDKs
 libmpv-2.dll
