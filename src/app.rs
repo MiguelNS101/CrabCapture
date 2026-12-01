@@ -17,7 +17,7 @@ use crate::capture::mpv_engine::{
 use crate::config::schema::{
     clamp_overscan_percent, AppConfig, ColorConfig, ConsoleProfile, DisplayMode, ProfileDiff,
 };
-use crate::config::storage::{ConfigMode, ConfigSaver};
+use crate::config::storage::{save_config_atomic, ConfigMode, ConfigSaver};
 use crate::platform::runtime_bootstrap::{
     is_dll_update_needed, LibmpvOrigin, RuntimeDownloadEvent, RuntimeDownloader,
 };
@@ -163,6 +163,7 @@ pub struct CaptureViewerApp {
     audio_active_input_name: Option<String>,
     audio_session_enabled: bool,
     config: AppConfig,
+    config_path: PathBuf,
     config_mode: ConfigMode,
     config_saver: Option<ConfigSaver>,
     launch_overrides: LaunchOverrides,
@@ -328,12 +329,12 @@ impl CaptureViewerApp {
             }
         };
 
-        let config_saver = match ConfigSaver::new(config_path) {
+        let config_saver = match ConfigSaver::new(config_path.clone()) {
             Ok(saver) => Some(saver),
             Err(err) => {
                 tracing::warn!(
                     error = %format!("{err:#}"),
-                    "Falha ao iniciar thread ConfigSaver; alterações não serão salvas em disco."
+                    "Falha ao iniciar thread ConfigSaver; alterações serão salvas diretamente no encerramento."
                 );
                 None
             }
@@ -425,6 +426,7 @@ impl CaptureViewerApp {
             audio_active_input_name: None,
             audio_session_enabled,
             config: app_config,
+            config_path,
             config_mode,
             config_saver,
             launch_overrides,
@@ -2233,11 +2235,15 @@ impl CaptureViewerApp {
         if self.display_mode != DisplayMode::Windowed {
             return;
         }
-        let (minimized, inner_rect) = ctx.input(|i| {
+        let (minimized, maximized, inner_rect) = ctx.input(|i| {
             let vp = i.viewport();
-            (vp.minimized.unwrap_or(false), vp.inner_rect)
+            (
+                vp.minimized.unwrap_or(false),
+                vp.maximized.unwrap_or(false),
+                vp.inner_rect,
+            )
         });
-        if minimized {
+        if minimized || maximized {
             return;
         }
         let Some(rect) = inner_rect else {
@@ -2350,6 +2356,7 @@ impl CaptureViewerApp {
                     }
                 }
                 MpvEventSummary::VideoReady { width, height } => {
+                    let was_active = matches!(self.stream_state, StreamState::Active);
                     if width > 0 && height > 0 {
                         self.video_size = (width, height);
                     }
@@ -2361,6 +2368,10 @@ impl CaptureViewerApp {
                     self.idle_message = None;
                     self.video_reconnect.reset();
                     self.stream_state = StreamState::Active;
+                    if !was_active {
+                        self.apply_color_settings_live();
+                        self.apply_overscan_live();
+                    }
                 }
                 MpvEventSummary::EndFile { reason, is_error } => {
                     if self.is_recording {
@@ -2463,8 +2474,15 @@ impl CaptureViewerApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let os_fullscreen = ctx.input(|i| i.viewport().fullscreen);
-        if os_fullscreen != self.last_observed_os_fullscreen {
+        let (os_fullscreen, close_requested, minimized) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.fullscreen,
+                vp.close_requested(),
+                vp.minimized.unwrap_or(false),
+            )
+        });
+        if !close_requested && !minimized && os_fullscreen != self.last_observed_os_fullscreen {
             let prev = self.last_observed_os_fullscreen;
             self.last_observed_os_fullscreen = os_fullscreen;
             if let (Some(was_fs), Some(now_fs)) = (prev, os_fullscreen) {
@@ -3604,6 +3622,10 @@ impl eframe::App for CaptureViewerApp {
 
         self.poll_runtime_bootstrap(ctx);
         self.poll_updater(ctx);
+        if let Some(err_msg) = self.config_saver.as_ref().and_then(ConfigSaver::take_last_error) {
+            self.toast
+                .show_error(format!("Não foi possível salvar config.json: {err_msg}"));
+        }
         self.poll_usb_events(ctx);
         self.poll_hardware_scan(ctx);
         self.poll_mpv_events(ctx);
@@ -3685,17 +3707,42 @@ impl eframe::App for CaptureViewerApp {
 
     fn on_exit(&mut self, _gl: Option<&glow::Context>) {
         tracing::info!(
-            "Encerrando Capture Viewer; liberando ReplayEngine/WakeLock/UsbMonitor, salvando config.json e encerrando AudioEngine/MpvEngine."
+            path = %self.config_path.display(),
+            "Encerrando CrabCapture; salvando config.json e liberando ReplayEngine/WakeLock/UsbMonitor/AudioEngine/MpvEngine."
         );
+
+        // Persiste o snapshot mais recente de `self.config` ANTES de qualquer teardown de hardware.
+        let saved_via_worker = match self.config_saver.take() {
+            Some(mut saver) => {
+                let res = saver.save_now(self.config.clone());
+                saver.shutdown();
+                if let Err(err) = res {
+                    tracing::warn!(
+                        path = %self.config_path.display(),
+                        error = %format!("{err:#}"),
+                        "Falha ao salvar config.json via ConfigSaver no on_exit; tentando gravação direta."
+                    );
+                    false
+                } else {
+                    true
+                }
+            }
+            None => false,
+        };
+        if !saved_via_worker {
+            if let Err(err) = save_config_atomic(&self.config_path, &self.config) {
+                tracing::error!(
+                    path = %self.config_path.display(),
+                    error = %format!("{err:#}"),
+                    "Falha final ao gravar config.json no encerramento."
+                );
+            }
+        }
 
         self.stop_replay_engine();
         self.wake_lock.set_active(false);
         if let Some(mut monitor) = self.usb_monitor.take() {
             monitor.shutdown();
-        }
-        if let Some(mut saver) = self.config_saver.take() {
-            saver.flush();
-            saver.shutdown();
         }
         if let Some(mut audio) = self.audio_engine.take() {
             audio.shutdown();
@@ -3727,6 +3774,12 @@ fn init_mpv_engine_with_config(
     });
 
     let mut engine = MpvEngine::new(gl, on_update)?;
+    if let Err(err) = engine.set_color_settings(&app_config.color.to_video_color_settings()) {
+        tracing::warn!(
+            error = %format!("{err:#}"),
+            "Falha ao aplicar ajustes de cor iniciais no libmpv."
+        );
+    }
     if let Err(err) = engine.set_shader_preset(&app_config.video.shader_preset) {
         tracing::warn!(
             error = %format!("{err:#}"),
@@ -4087,10 +4140,12 @@ fn build_video_config(
         Some(cap) => MpvVideoConfig::from_device_and_capability(device, cap, color_range),
         None => MpvVideoConfig {
             device_name: preferred_dshow_device_name(device),
-            width: 1920,
-            height: 1080,
-            fps: 60.0,
-            pixel_format: PixelFormat::Other(String::new()),
+            width: saved_video.and_then(|s| s.width).unwrap_or(1920),
+            height: saved_video.and_then(|s| s.height).unwrap_or(1080),
+            fps: saved_video.and_then(|s| s.fps).unwrap_or(60.0),
+            pixel_format: saved_video
+                .and_then(|s| s.pixel_format.clone())
+                .unwrap_or_else(|| PixelFormat::Other(String::new())),
             color_range,
         },
     };
