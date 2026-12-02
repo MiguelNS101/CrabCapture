@@ -174,7 +174,7 @@ mod win_impl {
     use std::sync::mpsc::{self, Sender};
     use std::sync::Arc;
     use std::thread;
-    use windows::core::PCWSTR;
+    use windows::core::{GUID, PCWSTR};
     use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -182,15 +182,38 @@ mod win_impl {
         GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
         RegisterDeviceNotificationW, SetTimer, SetWindowLongPtrW, TranslateMessage,
         UnregisterClassW, UnregisterDeviceNotification, CREATESTRUCTW, DBT_DEVICEARRIVAL,
-        DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_ALL_INTERFACE_CLASSES,
-        DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W, GWLP_USERDATA,
-        HDEVNOTIFY, HWND_MESSAGE, MSG, REGISTER_NOTIFICATION_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WM_NCCREATE, WM_QUIT, WM_TIMER, WNDCLASSEXW,
+        DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_WINDOW_HANDLE,
+        DEV_BROADCAST_DEVICEINTERFACE_W, DEV_BROADCAST_HDR, GWLP_USERDATA, HDEVNOTIFY,
+        HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE,
+        WM_NCCREATE, WM_QUIT, WM_TIMER, WNDCLASSEXW,
     };
 
     const DEBOUNCE_TIMER_ID: usize = 1;
     const DEBOUNCE_MS: u32 = 700;
     static CLASS_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    /// `KSCATEGORY_CAPTURE` (`{65E8773D-8F56-11D0-A3B9-00A0C9223196}`) — filtros DirectShow/KS de captura.
+    const KSCATEGORY_CAPTURE: GUID = GUID::from_u128(0x65e8773d_8f56_11d0_a3b9_00a0c9223196);
+    /// `KSCATEGORY_VIDEO` (`{6994AD05-93EF-11D0-A3CC-00A0C9223196}`) — dispositivos de vídeo KS.
+    const KSCATEGORY_VIDEO: GUID = GUID::from_u128(0x6994ad05_93ef_11d0_a3cc_00a0c9223196);
+    /// `KSCATEGORY_VIDEO_CAMERA` (`{E5323777-F976-4F5B-9B55-B94699C46E44}`) — câmeras/placas UVC modernas.
+    const KSCATEGORY_VIDEO_CAMERA: GUID = GUID::from_u128(0xe5323777_f976_4f5b_9b55_b94699c46e44);
+    /// `KSCATEGORY_AUDIO` (`{6994AD04-93EF-11D0-A3CC-00A0C9223196}`) — endpoints de áudio KS/WASAPI.
+    const KSCATEGORY_AUDIO: GUID = GUID::from_u128(0x6994ad04_93ef_11d0_a3cc_00a0c9223196);
+
+    /// Apenas classes de interface de captura de vídeo e áudio são monitoradas, evitando que
+    /// eventos PnP não relacionados (Bluetooth, Joy-Con/controles HID, monitores, hubs, energia)
+    /// disparem rescans desnecessários enquanto uma placa de captura está transmitindo.
+    const MONITORED_INTERFACE_CLASSES: &[GUID] = &[
+        KSCATEGORY_CAPTURE,
+        KSCATEGORY_VIDEO,
+        KSCATEGORY_VIDEO_CAMERA,
+        KSCATEGORY_AUDIO,
+    ];
+
+    pub(super) fn is_monitored_interface_guid(guid: &GUID) -> bool {
+        MONITORED_INTERFACE_CLASSES.contains(guid)
+    }
 
     struct MonitorWindowState {
         tx: Sender<UsbChangeEvent>,
@@ -322,36 +345,47 @@ mod win_impl {
             }
         };
 
-        let mut filter = DEV_BROADCAST_DEVICEINTERFACE_W::default();
-        filter.dbcc_size = size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32;
-        filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE.0;
+        let mut notify_handles: Vec<HDEVNOTIFY> =
+            Vec::with_capacity(MONITORED_INTERFACE_CLASSES.len());
+        let mut last_reg_err = None;
 
-        let notify_flags = REGISTER_NOTIFICATION_FLAGS(
-            DEVICE_NOTIFY_WINDOW_HANDLE.0 | DEVICE_NOTIFY_ALL_INTERFACE_CLASSES.0,
-        );
+        for &class_guid in MONITORED_INTERFACE_CLASSES {
+            let mut filter = DEV_BROADCAST_DEVICEINTERFACE_W::default();
+            filter.dbcc_size = size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32;
+            filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE.0;
+            filter.dbcc_classguid = class_guid;
 
-        let notify_handle: Result<HDEVNOTIFY, _> = unsafe {
-            RegisterDeviceNotificationW(
-                HANDLE(hwnd.0),
-                &filter as *const _ as *const c_void,
-                notify_flags,
-            )
-        };
-
-        let notify_handle = match notify_handle {
-            Ok(handle) => handle,
-            Err(err) => {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                    drop(Box::from_raw(state_ptr));
-                    let _ = UnregisterClassW(class_pcwstr, hinstance);
+            match unsafe {
+                RegisterDeviceNotificationW(
+                    HANDLE(hwnd.0),
+                    &filter as *const _ as *const c_void,
+                    DEVICE_NOTIFY_WINDOW_HANDLE,
+                )
+            } {
+                Ok(handle) => notify_handles.push(handle),
+                Err(err) => {
+                    tracing::warn!(
+                        guid = ?class_guid,
+                        error = %err,
+                        "RegisterDeviceNotificationW falhou para uma classe de dispositivo; continuando com as demais."
+                    );
+                    last_reg_err = Some(err);
                 }
-                let _ = ready_tx.send(Err(format!(
-                    "RegisterDeviceNotificationW falhou: {err}"
-                )));
-                return;
             }
-        };
+        }
+
+        if notify_handles.is_empty() {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+                drop(Box::from_raw(state_ptr));
+                let _ = UnregisterClassW(class_pcwstr, hinstance);
+            }
+            let err_msg = last_reg_err
+                .map(|err| format!("RegisterDeviceNotificationW falhou: {err}"))
+                .unwrap_or_else(|| "RegisterDeviceNotificationW não registrou nenhuma classe".to_string());
+            let _ = ready_tx.send(Err(err_msg));
+            return;
+        }
 
         let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
@@ -369,7 +403,9 @@ mod win_impl {
 
         unsafe {
             let _ = KillTimer(hwnd, DEBOUNCE_TIMER_ID);
-            let _ = UnregisterDeviceNotification(notify_handle);
+            for handle in notify_handles {
+                let _ = UnregisterDeviceNotification(handle);
+            }
             let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
             drop(Box::from_raw(state_ptr));
@@ -377,6 +413,21 @@ mod win_impl {
         }
 
         tracing::debug!("Thread usb-monitor encerrada com limpeza completa.");
+    }
+
+    unsafe fn event_matches_monitored_interface(lparam: LPARAM) -> bool {
+        if lparam.0 == 0 {
+            return false;
+        }
+        let hdr = std::ptr::read_unaligned(lparam.0 as *const DEV_BROADCAST_HDR);
+        if hdr.dbch_devicetype != DBT_DEVTYP_DEVICEINTERFACE {
+            return false;
+        }
+        if (hdr.dbch_size as usize) < size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() {
+            return false;
+        }
+        let dev = std::ptr::read_unaligned(lparam.0 as *const DEV_BROADCAST_DEVICEINTERFACE_W);
+        is_monitored_interface_guid(&dev.dbcc_classguid)
     }
 
     unsafe extern "system" fn usb_wnd_proc(
@@ -400,7 +451,7 @@ mod win_impl {
                 let arrived = event_type == DBT_DEVICEARRIVAL;
                 let removed = event_type == DBT_DEVICEREMOVECOMPLETE;
 
-                if arrived || removed {
+                if (arrived || removed) && event_matches_monitored_interface(lparam) {
                     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MonitorWindowState;
                     if !ptr.is_null() {
                         let state = &mut *ptr;
@@ -495,5 +546,34 @@ mod tests {
         ctrl.set_enabled(false);
         assert_eq!(ctrl.remaining_at(now), None);
         assert!(!ctrl.poll_ready_at(now + Duration::from_secs(5)));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn monitored_interface_guids_match_capture_and_audio_only() {
+        use windows::core::GUID;
+
+        // KSCATEGORY_CAPTURE, KSCATEGORY_VIDEO, KSCATEGORY_VIDEO_CAMERA, KSCATEGORY_AUDIO
+        assert!(win_impl::is_monitored_interface_guid(&GUID::from_u128(
+            0x65e8773d_8f56_11d0_a3b9_00a0c9223196
+        )));
+        assert!(win_impl::is_monitored_interface_guid(&GUID::from_u128(
+            0x6994ad05_93ef_11d0_a3cc_00a0c9223196
+        )));
+        assert!(win_impl::is_monitored_interface_guid(&GUID::from_u128(
+            0xe5323777_f976_4f5b_9b55_b94699c46e44
+        )));
+        assert!(win_impl::is_monitored_interface_guid(&GUID::from_u128(
+            0x6994ad04_93ef_11d0_a3cc_00a0c9223196
+        )));
+
+        // GUID_DEVINTERFACE_HID ({4D1E55B2-F16F-11CF-88CB-001111000030}) — controles/Joy-Con não devem disparar rescan
+        assert!(!win_impl::is_monitored_interface_guid(&GUID::from_u128(
+            0x4d1e55b2_f16f_11cf_88cb_001111000030
+        )));
+        // GUID_DEVINTERFACE_MONITOR ({E6F07B5F-EE97-4A90-B076-33F57BF4EAA7}) — eventos de display não devem disparar rescan
+        assert!(!win_impl::is_monitored_interface_guid(&GUID::from_u128(
+            0xe6f07b5f_ee97_4a90_b076_33f57bf4eaa7
+        )));
     }
 }

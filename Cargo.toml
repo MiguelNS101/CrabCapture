@@ -1,6 +1,6 @@
 [package]
 name = "capture-viewer"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "CrabCapture — Native low-latency Windows capture card viewer powered by Rust and libmpv"
 repository = "https://github.com/MiguelNS101/CrabCapture"

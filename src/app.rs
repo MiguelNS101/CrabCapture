@@ -1,12 +1,13 @@
 use crate::audio::devices::{
-    enumerate_audio_devices, suggest_audio_input_for_video, AudioDeviceInfo, AudioDeviceInventory,
+    enumerate_audio_devices_preserving, suggest_audio_input_for_video, AudioDeviceInfo,
+    AudioDeviceInventory,
 };
 use crate::audio::passthrough::{
     clamp_buffer_ms, clamp_delay_offset_ms, clamp_volume, effective_target_ms, AudioEngine,
     AudioPassthroughConfig, AudioStatus, AudioTelemetrySnapshot,
 };
 use crate::capture::device_enum::{
-    enumerate_video_devices, PixelFormat, VideoCapability, VideoDeviceInfo,
+    enumerate_video_devices_preserving, PixelFormat, VideoCapability, VideoDeviceInfo,
 };
 use crate::capture::mpv_engine::{
     compute_video_rect_ex, ensure_builtin_shaders_extracted, list_custom_shaders,
@@ -939,6 +940,77 @@ impl CaptureViewerApp {
         self.start_hardware_scan_with_reason(ctx, ScanReason::Manual);
     }
 
+    fn cached_active_devices_for_scan(
+        &self,
+    ) -> (Vec<VideoDeviceInfo>, Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>) {
+        let HardwareScanState::Ready {
+            video_devices,
+            audio_inventory,
+            ..
+        } = &self.scan_state
+        else {
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
+
+        let cached_video = if matches!(
+            self.stream_state,
+            StreamState::Active | StreamState::Connecting
+        ) {
+            video_devices
+                .iter()
+                .filter(|dev| {
+                    let matches_cfg = self.active_config.as_ref().is_some_and(|cfg| {
+                        preferred_dshow_device_name(dev) == cfg.device_name
+                            || dev.dshow_alt_name.as_deref() == Some(cfg.device_name.as_str())
+                    });
+                    let matches_label = self
+                        .active_device_label
+                        .as_deref()
+                        .is_some_and(|lbl| dev.friendly_name == lbl);
+                    (matches_cfg || matches_label) && !dev.capabilities.is_empty()
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let (active_in_name, active_out_name) = match &self.audio_status {
+            AudioStatus::Running {
+                input_name,
+                output_name,
+                ..
+            } => (Some(input_name.as_str()), Some(output_name.as_str())),
+            _ if self.audio_started => (
+                self.audio_active_input_name.as_deref(),
+                self.config.audio.output_device.as_deref(),
+            ),
+            _ => (None, None),
+        };
+
+        let cached_audio_inputs = match active_in_name {
+            Some(name) => audio_inventory
+                .inputs
+                .iter()
+                .filter(|dev| dev.name == name && dev.default_config.is_some())
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        };
+
+        let cached_audio_outputs = match active_out_name {
+            Some(name) => audio_inventory
+                .outputs
+                .iter()
+                .filter(|dev| dev.name == name && dev.default_config.is_some())
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        };
+
+        (cached_video, cached_audio_inputs, cached_audio_outputs)
+    }
+
     fn start_hardware_scan_with_reason(&mut self, ctx: &egui::Context, reason: ScanReason) {
         if self.is_scanning() {
             if reason == ScanReason::UsbEvent {
@@ -947,18 +1019,29 @@ impl CaptureViewerApp {
             return;
         }
 
+        let (cached_video, cached_audio_inputs, cached_audio_outputs) =
+            self.cached_active_devices_for_scan();
+
         let (tx, rx) = mpsc::channel::<HardwareScanResult>();
         let repaint_ctx = ctx.clone();
 
         let spawn_res = std::thread::Builder::new()
             .name("hardware-scan".to_string())
             .spawn(move || {
-                tracing::debug!("Iniciando scan de hardware (DirectShow + WASAPI) em background.");
+                tracing::debug!(
+                    cached_video = cached_video.len(),
+                    cached_audio_in = cached_audio_inputs.len(),
+                    cached_audio_out = cached_audio_outputs.len(),
+                    "Iniciando scan de hardware (DirectShow + WASAPI) em background."
+                );
 
-                let video_devices =
-                    enumerate_video_devices().map_err(|err| format!("{err:#}"));
-                let audio_inventory =
-                    enumerate_audio_devices().map_err(|err| format!("{err:#}"));
+                let video_devices = enumerate_video_devices_preserving(&cached_video)
+                    .map_err(|err| format!("{err:#}"));
+                let audio_inventory = enumerate_audio_devices_preserving(
+                    &cached_audio_inputs,
+                    &cached_audio_outputs,
+                )
+                .map_err(|err| format!("{err:#}"));
 
                 let _ = tx.send(HardwareScanResult {
                     video_devices,

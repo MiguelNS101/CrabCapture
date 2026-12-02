@@ -753,11 +753,34 @@ fn render_video_card(
                     ui.add_space(4.0);
 
                     // Formato de Pixel filtrado por Resolução + FPS
-                    ui.label(
-                        RichText::new("Formato de pixel")
-                            .size(12.0)
-                            .color(with_alpha(palette.text_secondary, alpha)),
-                    );
+                    let has_yuy2_option = valid_fmt == PixelFormat::Yuy2
+                        || fmt_options.iter().any(|pf| *pf == PixelFormat::Yuy2);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Formato de pixel")
+                                .size(12.0)
+                                .color(with_alpha(palette.text_secondary, alpha)),
+                        );
+                        if has_yuy2_option {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new("⚠ Aviso YUY2")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(with_alpha(palette.warning, alpha)),
+                                    )
+                                    .on_hover_text(
+                                        "YUY2 exige alta banda e energia USB 3.0 (~250 MB/s em 1080p60).\n\
+                                         Em placas com HDMI passthrough alimentadas por USB (ex.: Hagibis/MS2130,\n\
+                                         especialmente com Switch 2 / HDR), isso pode causar piscadas na TV.\n\
+                                         Se ocorrer, troque para MJPEG, use uma porta USB 3.0 traseira ou desative o HDR.",
+                                    );
+                                },
+                            );
+                        }
+                    });
                     egui::ComboBox::from_id_salt("video_pixfmt_combo")
                         .width(ui.available_width())
                         .selected_text(format_pixel_format_label(&valid_fmt))
@@ -780,6 +803,27 @@ fn render_video_card(
                                 }
                             }
                         });
+
+                    if valid_fmt == PixelFormat::Yuy2 {
+                        ui.add_space(4.0);
+                        egui::Frame::none()
+                            .fill(with_alpha(palette.warning, alpha * 0.12))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                with_alpha(palette.warning, alpha * 0.35),
+                            ))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(
+                                        "⚠ YUY2 exige alta banda/energia USB 3.0 e pode causar piscadas na TV em placas com passthrough (ex.: Hagibis/MS2130 com Switch 2/HDR). Se piscar, troque para MJPEG ou use porta USB 3.0 traseira.",
+                                    )
+                                    .size(11.0)
+                                    .color(with_alpha(palette.text_primary, alpha)),
+                                );
+                            });
+                    }
                 }
             }
         }
@@ -2246,8 +2290,8 @@ fn find_selected_video_device<'a>(
 fn format_pixel_format_label(fmt: &PixelFormat) -> String {
     match fmt {
         PixelFormat::Nv12 => "NV12 (sem compressão • recomendado)".to_string(),
-        PixelFormat::Yuy2 => "YUY2 (sem compressão)".to_string(),
-        PixelFormat::Mjpeg => "MJPEG (comprimido)".to_string(),
+        PixelFormat::Yuy2 => "YUY2 (sem compressão • alta banda USB)".to_string(),
+        PixelFormat::Mjpeg => "MJPEG (comprimido • mais estável)".to_string(),
         PixelFormat::I420 => "I420 (sem compressão)".to_string(),
         PixelFormat::Rgb24 => "RGB24 (sem compressão)".to_string(),
         PixelFormat::Rgb32 => "RGB32 (sem compressão)".to_string(),

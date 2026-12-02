@@ -37,13 +37,27 @@ pub struct AudioDeviceInventory {
 
 /// Enumera todas as entradas e saídas de áudio disponíveis via WASAPI (com fallback seguro).
 pub fn enumerate_audio_devices() -> Result<AudioDeviceInventory> {
+    enumerate_audio_devices_preserving(&[], &[])
+}
+
+/// Enumera entradas e saídas WASAPI reutilizando `default_config` em cache para endpoints ativos,
+/// evitando instanciar `IAudioClient::GetMixFormat` sobre dispositivos em streaming contínuo.
+pub fn enumerate_audio_devices_preserving(
+    cached_active_inputs: &[AudioDeviceInfo],
+    cached_active_outputs: &[AudioDeviceInfo],
+) -> Result<AudioDeviceInventory> {
     let host = select_audio_host();
 
     let default_input_name = host.default_input_device().and_then(|dev| dev.name().ok());
     let default_output_name = host.default_output_device().and_then(|dev| dev.name().ok());
 
     let mut inputs = match host.input_devices() {
-        Ok(devices) => collect_devices(devices, AudioDirection::Input, default_input_name.as_deref()),
+        Ok(devices) => collect_devices(
+            devices,
+            AudioDirection::Input,
+            default_input_name.as_deref(),
+            cached_active_inputs,
+        ),
         Err(err) => {
             tracing::warn!(
                 error = %err,
@@ -54,9 +68,12 @@ pub fn enumerate_audio_devices() -> Result<AudioDeviceInventory> {
     };
 
     let mut outputs = match host.output_devices() {
-        Ok(devices) => {
-            collect_devices(devices, AudioDirection::Output, default_output_name.as_deref())
-        }
+        Ok(devices) => collect_devices(
+            devices,
+            AudioDirection::Output,
+            default_output_name.as_deref(),
+            cached_active_outputs,
+        ),
         Err(err) => {
             tracing::warn!(
                 error = %err,
@@ -91,10 +108,22 @@ fn select_audio_host() -> Host {
     cpal::default_host()
 }
 
+fn find_cached_audio_config(
+    cached: &[AudioDeviceInfo],
+    device_name: &str,
+    direction: AudioDirection,
+) -> Option<AudioConfigSummary> {
+    cached
+        .iter()
+        .find(|dev| dev.direction == direction && dev.name == device_name)
+        .and_then(|dev| dev.default_config.clone())
+}
+
 fn collect_devices<I>(
     devices: I,
     direction: AudioDirection,
     default_name: Option<&str>,
+    cached_active: &[AudioDeviceInfo],
 ) -> Vec<AudioDeviceInfo>
 where
     I: Iterator<Item = Device>,
@@ -122,7 +151,17 @@ where
             false
         };
 
-        let default_config = read_default_config(&device, &name, direction);
+        let default_config = match find_cached_audio_config(cached_active, &name, direction) {
+            Some(cached_cfg) => {
+                tracing::debug!(
+                    device = %name,
+                    direction = ?direction,
+                    "Pulando consulta IAudioClient em endpoint de áudio ativo; reutilizando config em cache."
+                );
+                Some(cached_cfg)
+            }
+            None => read_default_config(&device, &name, direction),
+        };
 
         result.push(AudioDeviceInfo {
             name,
@@ -502,6 +541,30 @@ mod tests {
         assert_eq!(
             names,
             vec!["Middle Default", "alpha Mic", "Beta Mic", "Zeta Mic"]
+        );
+    }
+
+    #[test]
+    fn find_cached_audio_config_respects_name_direction_and_presence() {
+        let cached = vec![make_input("Digital Audio Interface (Hagibis)", false)];
+
+        assert!(find_cached_audio_config(
+            &cached,
+            "Digital Audio Interface (Hagibis)",
+            AudioDirection::Input
+        )
+        .is_some());
+        assert_eq!(
+            find_cached_audio_config(
+                &cached,
+                "Digital Audio Interface (Hagibis)",
+                AudioDirection::Output
+            ),
+            None
+        );
+        assert_eq!(
+            find_cached_audio_config(&cached, "Outro Microfone", AudioDirection::Input),
+            None
         );
     }
 }

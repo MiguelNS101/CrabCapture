@@ -219,23 +219,84 @@ fn resolve_fps_bounds(
     (min_fps, max_fps, default_fps)
 }
 
+/// Localiza capacidades previamente descobertas para uma placa atualmente em streaming,
+/// permitindo pular `moniker.BindToObject` / `IAMStreamConfig` durante rescans em background.
+fn find_cached_video_capabilities<'a>(
+    cached_active: &'a [VideoDeviceInfo],
+    dshow_alt_name: Option<&str>,
+    device_path: Option<&str>,
+    friendly_name: &str,
+) -> Option<&'a [VideoCapability]> {
+    if cached_active.is_empty() {
+        return None;
+    }
+
+    if let Some(alt) = dshow_alt_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(dev) = cached_active.iter().find(|dev| {
+            !dev.capabilities.is_empty()
+                && dev
+                    .dshow_alt_name
+                    .as_deref()
+                    .is_some_and(|cached_alt| cached_alt.eq_ignore_ascii_case(alt))
+        }) {
+            return Some(dev.capabilities.as_slice());
+        }
+    }
+
+    if let Some(path) = device_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(dev) = cached_active.iter().find(|dev| {
+            !dev.capabilities.is_empty()
+                && dev
+                    .device_path
+                    .as_deref()
+                    .is_some_and(|cached_path| cached_path.eq_ignore_ascii_case(path))
+        }) {
+            return Some(dev.capabilities.as_slice());
+        }
+    }
+
+    let friendly_trimmed = friendly_name.trim();
+    if !friendly_trimmed.is_empty() {
+        if let Some(dev) = cached_active.iter().find(|dev| {
+            !dev.capabilities.is_empty()
+                && (dev.friendly_name == friendly_trimmed
+                    || dev.friendly_name.eq_ignore_ascii_case(friendly_trimmed))
+        }) {
+            return Some(dev.capabilities.as_slice());
+        }
+    }
+
+    None
+}
+
 /// Enumera todos os dispositivos de entrada de vídeo DirectShow e suas capacidades suportadas.
-#[cfg(target_os = "windows")]
 pub fn enumerate_video_devices() -> Result<Vec<VideoDeviceInfo>> {
-    win_impl::enumerate_video_devices_win32()
+    enumerate_video_devices_preserving(&[])
+}
+
+/// Enumera dispositivos de entrada de vídeo DirectShow preservando capacidades em cache para
+/// dispositivos que já estão em streaming ativo (evitando `BindToObject` / `IAMStreamConfig`
+/// sobre a placa ao vivo, o que pode causar glitches UVC ou piscadas no HDMI passthrough).
+#[cfg(target_os = "windows")]
+pub fn enumerate_video_devices_preserving(
+    cached_active: &[VideoDeviceInfo],
+) -> Result<Vec<VideoDeviceInfo>> {
+    win_impl::enumerate_video_devices_win32(cached_active)
 }
 
 /// Stub para plataformas não-Windows.
 #[cfg(not(target_os = "windows"))]
-pub fn enumerate_video_devices() -> Result<Vec<VideoDeviceInfo>> {
+pub fn enumerate_video_devices_preserving(
+    _cached_active: &[VideoDeviceInfo],
+) -> Result<Vec<VideoDeviceInfo>> {
     Ok(Vec::new())
 }
 
 #[cfg(target_os = "windows")]
 mod win_impl {
     use super::{
-        dedup_and_sort_capabilities, normalize_dshow_alt_name, resolve_fps_bounds, PixelFormat,
-        VideoCapability, VideoDeviceInfo,
+        dedup_and_sort_capabilities, find_cached_video_capabilities, normalize_dshow_alt_name,
+        resolve_fps_bounds, PixelFormat, VideoCapability, VideoDeviceInfo,
     };
     use anyhow::{Context, Result};
     use std::ffi::c_void;
@@ -360,7 +421,9 @@ mod win_impl {
         }
     }
 
-    pub fn enumerate_video_devices_win32() -> Result<Vec<VideoDeviceInfo>> {
+    pub fn enumerate_video_devices_win32(
+        cached_active: &[VideoDeviceInfo],
+    ) -> Result<Vec<VideoDeviceInfo>> {
         let _com = ComGuard::init_multithreaded()?;
 
         let dev_enum: ICreateDevEnum =
@@ -400,7 +463,7 @@ mod win_impl {
             };
 
             device_index += 1;
-            match inspect_moniker(&moniker, device_index) {
+            match inspect_moniker(&moniker, device_index, cached_active) {
                 Ok(device) => devices.push(device),
                 Err(err) => {
                     tracing::warn!(
@@ -415,7 +478,11 @@ mod win_impl {
         Ok(devices)
     }
 
-    fn inspect_moniker(moniker: &IMoniker, device_index: usize) -> Result<VideoDeviceInfo> {
+    fn inspect_moniker(
+        moniker: &IMoniker,
+        device_index: usize,
+        cached_active: &[VideoDeviceInfo],
+    ) -> Result<VideoDeviceInfo> {
         let prop_bag: IPropertyBag = unsafe { moniker.BindToStorage(None, None) }
             .context("falha ao abrir IPropertyBag do dispositivo")?;
 
@@ -429,15 +496,29 @@ mod win_impl {
         let dshow_alt_name = read_moniker_display_name(moniker)
             .and_then(|display_name| normalize_dshow_alt_name(&display_name));
 
-        let capabilities = match query_device_capabilities(moniker, &friendly_name) {
-            Ok(caps) => caps,
-            Err(err) => {
-                tracing::warn!(
-                    device = %friendly_name,
-                    error = %format!("{err:#}"),
-                    "Não foi possível consultar capacidades do dispositivo (pode estar em uso ou sem permissão de acesso)."
-                );
-                Vec::new()
+        let capabilities = if let Some(cached_caps) = find_cached_video_capabilities(
+            cached_active,
+            dshow_alt_name.as_deref(),
+            device_path.as_deref(),
+            &friendly_name,
+        ) {
+            tracing::debug!(
+                device = %friendly_name,
+                cached_modes = cached_caps.len(),
+                "Pulando BindToObject/IAMStreamConfig em placa de vídeo ativa; reutilizando capacidades em cache."
+            );
+            cached_caps.to_vec()
+        } else {
+            match query_device_capabilities(moniker, &friendly_name) {
+                Ok(caps) => caps,
+                Err(err) => {
+                    tracing::warn!(
+                        device = %friendly_name,
+                        error = %format!("{err:#}"),
+                        "Não foi possível consultar capacidades do dispositivo (pode estar em uso ou sem permissão de acesso)."
+                    );
+                    Vec::new()
+                }
             }
         };
 
@@ -782,5 +863,63 @@ mod tests {
             capabilities: vec![cap_yuy2_1080p30, cap_mjpeg_1080p60.clone()],
         };
         assert_eq!(device_usb2.recommended_capability(), Some(&cap_mjpeg_1080p60));
+    }
+
+    #[test]
+    fn find_cached_video_capabilities_matches_active_device_and_ignores_empty_cache() {
+        let cap_mjpeg = VideoCapability {
+            width: 1920,
+            height: 1080,
+            min_fps: 30.0,
+            max_fps: 60.0,
+            default_fps: 60.0,
+            pixel_format: PixelFormat::Mjpeg,
+        };
+        let cached = vec![
+            VideoDeviceInfo {
+                friendly_name: "Hagibis USB3 Video".to_string(),
+                device_path: Some(r"\\?\usb#vid_534d&pid_2130#1234".to_string()),
+                dshow_alt_name: Some(r"@device_pnp_\\?\usb#vid_534d&pid_2130#1234".to_string()),
+                capabilities: vec![cap_mjpeg.clone()],
+            },
+            VideoDeviceInfo {
+                friendly_name: "Empty Cache Card".to_string(),
+                device_path: None,
+                dshow_alt_name: Some("@device_pnp_empty".to_string()),
+                capabilities: Vec::new(),
+            },
+        ];
+
+        assert_eq!(
+            find_cached_video_capabilities(
+                &cached,
+                Some(r"@device_pnp_\\?\usb#vid_534d&pid_2130#1234"),
+                None,
+                "Outro Nome"
+            ),
+            Some(std::slice::from_ref(&cap_mjpeg))
+        );
+        assert_eq!(
+            find_cached_video_capabilities(
+                &cached,
+                None,
+                Some(r"\\?\USB#VID_534D&PID_2130#1234"),
+                "Outro Nome"
+            ),
+            Some(std::slice::from_ref(&cap_mjpeg))
+        );
+        assert_eq!(
+            find_cached_video_capabilities(&cached, None, None, "hagibis usb3 video"),
+            Some(std::slice::from_ref(&cap_mjpeg))
+        );
+        assert_eq!(
+            find_cached_video_capabilities(
+                &cached,
+                Some("@device_pnp_empty"),
+                None,
+                "Empty Cache Card"
+            ),
+            None
+        );
     }
 }
