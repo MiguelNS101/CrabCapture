@@ -524,7 +524,8 @@ mod tests {
         cfg.video.fps = Some(60.0);
         cfg.video.pixel_format = Some(PixelFormat::Nv12);
         cfg.video.aspect_ratio = AspectRatio::Ratio4x3;
-        cfg.video.shader_preset = ShaderPreset::CasSharpen;
+        cfg.video.shader_preset = ShaderPreset::FsrUpscale;
+        cfg.video.anti_aliasing = true;
         cfg.video.overscan_percent = 2.5;
         cfg.video.deinterlace = DeinterlaceMode::Bob;
         cfg.color.brightness = 12;
@@ -545,6 +546,7 @@ mod tests {
         cfg.window.prevent_sleep = false;
         cfg.window.auto_reconnect = false;
         cfg.window.show_telemetry = true;
+        cfg.window.show_fps_counter = true;
         cfg.window.discord_friendly_title = false;
         cfg.window.auto_check_updates = false;
         cfg.replay.enabled = true;

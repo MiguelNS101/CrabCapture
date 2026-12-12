@@ -16,6 +16,7 @@ pub struct HudState<'a> {
     pub active_profile: Option<&'a str>,
     pub profiles: &'a [ConsoleProfile],
     pub shader_preset: &'a ShaderPreset,
+    pub anti_aliasing: bool,
     pub overscan_percent: f32,
     pub audio_enabled: bool,
     pub audio_muted: bool,
@@ -147,9 +148,16 @@ pub fn render_hud(
                         hud_status_badge(ui, active_prof, palette.accent_soft, palette.accent, eased);
                     }
 
-                    // Badges discretos para shader ativo e overscan > 0%
-                    if state.shader_preset.is_active() {
-                        let label = format!("GPU: {}", state.shader_preset.short_label());
+                    // Badges discretos para pós-processamento GPU ativo e overscan > 0%
+                    let gpu_label = match (state.anti_aliasing, state.shader_preset.is_active()) {
+                        (true, true) => {
+                            Some(format!("GPU: FXAA + {}", state.shader_preset.short_label()))
+                        }
+                        (true, false) => Some("GPU: FXAA".to_string()),
+                        (false, true) => Some(format!("GPU: {}", state.shader_preset.short_label())),
+                        (false, false) => None,
+                    };
+                    if let Some(label) = gpu_label {
                         hud_status_badge(ui, &label, palette.accent_soft, palette.accent, eased);
                     }
 

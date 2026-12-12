@@ -38,8 +38,8 @@ use crate::ui::settings_drawer::{
     render_settings_drawer, SettingsDrawerState, SettingsDrawerUiState, UpdateUiStatus,
 };
 use crate::ui::telemetry::{
-    format_rec_duration, render_recording_badge, render_replay_badge, render_telemetry_hud,
-    TelemetryHudInput, ToastState,
+    format_rec_duration, render_fps_counter, render_recording_badge, render_replay_badge,
+    render_telemetry_hud, TelemetryHudInput, ToastState,
 };
 use crate::ui::theme::{
     apply_theme, draw_keycap, install_initial_theme, keycap_button, system_is_dark,
@@ -1488,14 +1488,16 @@ impl CaptureViewerApp {
 
     fn apply_shader_preset_live(&mut self) {
         let preset = self.config.video.shader_preset.clone();
+        let anti_aliasing = self.config.video.anti_aliasing;
         match self.mpv_engine.lock() {
             Ok(mut guard) => {
                 if let Some(engine) = guard.as_mut() {
-                    if let Err(err) = engine.set_shader_preset(&preset) {
+                    if let Err(err) = engine.set_post_processing(&preset, anti_aliasing) {
                         tracing::warn!(
                             error = %format!("{err:#}"),
                             preset = ?preset,
-                            "Falha ao aplicar shader GLSL em tempo real no libmpv."
+                            anti_aliasing,
+                            "Falha ao aplicar pós-processamento GPU em tempo real no libmpv."
                         );
                     }
                 }
@@ -1571,7 +1573,10 @@ impl CaptureViewerApp {
     }
 
     fn poll_telemetry(&mut self, ctx: &egui::Context) {
-        if !self.config.window.show_telemetry && !self.is_recording {
+        if !self.config.window.show_telemetry
+            && !self.config.window.show_fps_counter
+            && !self.is_recording
+        {
             return;
         }
 
@@ -2103,6 +2108,7 @@ impl CaptureViewerApp {
 
         let color_settings = self.config.color.to_video_color_settings();
         let shader_preset = self.config.video.shader_preset.clone();
+        let anti_aliasing = self.config.video.anti_aliasing;
         let overscan_percent = self.config.video.overscan_percent;
         let deinterlace_mode = self.config.video.deinterlace;
 
@@ -2117,10 +2123,12 @@ impl CaptureViewerApp {
                                 "Falha ao aplicar ajustes de cor salvos no libmpv."
                             );
                         }
-                        if let Err(shader_err) = engine.set_shader_preset(&shader_preset) {
+                        if let Err(shader_err) =
+                            engine.set_post_processing(&shader_preset, anti_aliasing)
+                        {
                             tracing::warn!(
                                 error = %format!("{shader_err:#}"),
-                                "Falha ao aplicar shader salvo no libmpv."
+                                "Falha ao aplicar pós-processamento GPU salvo no libmpv."
                             );
                         }
                         if let Err(overscan_err) = engine.set_overscan_percent(overscan_percent) {
@@ -2907,6 +2915,16 @@ impl CaptureViewerApp {
                     config_dirty = true;
                     ctx.request_repaint();
                 }
+                UiAction::SetAntiAliasing(enabled) => {
+                    self.config.video.anti_aliasing = enabled;
+                    self.apply_shader_preset_live();
+                    config_dirty = true;
+                    tracing::info!(
+                        anti_aliasing = enabled,
+                        "Anti-Serrilhado (FXAA) atualizado em tempo real na GPU."
+                    );
+                    ctx.request_repaint();
+                }
                 UiAction::SetOverscanPercent(pct) => {
                     let clean = clamp_overscan_percent((pct * 2.0).round() / 2.0);
                     self.config.video.overscan_percent = clean;
@@ -3099,6 +3117,18 @@ impl CaptureViewerApp {
                         self.refresh_telemetry_now();
                     }
                     config_dirty = true;
+                    ctx.request_repaint();
+                }
+                UiAction::SetShowFpsCounter(enabled) => {
+                    self.config.window.show_fps_counter = enabled;
+                    if enabled {
+                        self.refresh_telemetry_now();
+                    }
+                    config_dirty = true;
+                    tracing::info!(
+                        show_fps_counter = enabled,
+                        "Contador de FPS compacto atualizado."
+                    );
                     ctx.request_repaint();
                 }
                 UiAction::CaptureScreenshot => {
@@ -3625,6 +3655,7 @@ impl CaptureViewerApp {
             auto_reconnect: self.config.window.auto_reconnect,
             wake_lock_active: self.wake_lock.is_active(),
             show_telemetry: self.config.window.show_telemetry,
+            show_fps_counter: self.config.window.show_fps_counter,
             is_recording: self.is_recording,
             replay_status: &self.replay_status,
             clip_save_in_progress: self.clip_save_in_progress,
@@ -3654,6 +3685,7 @@ impl CaptureViewerApp {
             active_profile: self.config.active_profile.as_deref(),
             profiles: &self.config.profiles,
             shader_preset: &self.config.video.shader_preset,
+            anti_aliasing: self.config.video.anti_aliasing,
             overscan_percent: self.config.video.overscan_percent,
             audio_enabled: self.audio_session_enabled,
             audio_muted,
@@ -3761,6 +3793,8 @@ impl eframe::App for CaptureViewerApp {
                 overlay_progress: self.overlay_progress,
             };
             render_telemetry_hud(ctx, &palette, &input);
+        } else if self.config.window.show_fps_counter {
+            render_fps_counter(ctx, &palette, &self.video_telemetry, self.overlay_progress);
         }
 
         if self.is_recording {
@@ -3863,10 +3897,12 @@ fn init_mpv_engine_with_config(
             "Falha ao aplicar ajustes de cor iniciais no libmpv."
         );
     }
-    if let Err(err) = engine.set_shader_preset(&app_config.video.shader_preset) {
+    if let Err(err) =
+        engine.set_post_processing(&app_config.video.shader_preset, app_config.video.anti_aliasing)
+    {
         tracing::warn!(
             error = %format!("{err:#}"),
-            "Falha ao aplicar shader_preset inicial no libmpv."
+            "Falha ao aplicar pós-processamento GPU inicial no libmpv."
         );
     }
     if let Err(err) = engine.set_overscan_percent(app_config.video.overscan_percent) {

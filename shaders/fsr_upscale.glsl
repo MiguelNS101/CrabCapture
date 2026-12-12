@@ -1,8 +1,9 @@
 //!HOOK MAIN
 //!BIND HOOKED
+//!WHEN OUTPUT.w MAIN.w > OUTPUT.h MAIN.h > +
 //!WIDTH OUTPUT.w
 //!HEIGHT OUTPUT.h
-//!DESC Lightweight Directional Spatial Upscaler (FSR-inspired EASU)
+//!DESC AMD FSR 1.0 EASU (Directional Spatial Upscaler)
 
 float luma(vec3 c) {
     return dot(c, vec3(0.299, 0.587, 0.114));
@@ -153,4 +154,55 @@ vec4 hook() {
 
     vec3 out_rgb = clamp(acc_color / max(acc_weight, 1e-5), min4, max4);
     return vec4(clamp(out_rgb, 0.0, 1.0), f_rgba.a);
+}
+
+//!HOOK MAIN
+//!BIND HOOKED
+//!DESC AMD FSR 1.0 RCAS (Robust Contrast Adaptive Sharpening)
+
+// 0.0 = nitidez maxima do RCAS, 2.0 = mais suave (0.20 = padrao nitido do FSR 1.0)
+#define RCAS_SHARPNESS 0.20
+#define FSR_RCAS_LIMIT 0.1875
+
+float rcas_luma(vec3 c) {
+    return c.g + 0.5 * (c.r + c.b);
+}
+
+vec4 hook() {
+    vec4 e_rgba = HOOKED_texOff(vec2( 0.0,  0.0));
+    vec3 b = HOOKED_texOff(vec2( 0.0, -1.0)).rgb;
+    vec3 d = HOOKED_texOff(vec2(-1.0,  0.0)).rgb;
+    vec3 e = e_rgba.rgb;
+    vec3 f = HOOKED_texOff(vec2( 1.0,  0.0)).rgb;
+    vec3 h = HOOKED_texOff(vec2( 0.0,  1.0)).rgb;
+
+    float bL = rcas_luma(b);
+    float dL = rcas_luma(d);
+    float eL = rcas_luma(e);
+    float fL = rcas_luma(f);
+    float hL = rcas_luma(h);
+
+    // Deteccao de ruido local para evitar amplificar artefatos de compressao (MJPEG)
+    float nz = 0.25 * (bL + dL + fL + hL) - eL;
+    float max_range = max(max(max(bL, dL), max(fL, hL)), eL)
+                    - min(min(min(bL, dL), min(fL, hL)), eL);
+    nz = clamp(abs(nz) / max(max_range, 1e-5), 0.0, 1.0);
+    nz = -0.5 * nz + 1.0;
+
+    // Envelope anti-ringing por canal (formula oficial FidelityFX FSR 1.0 RCAS)
+    vec3 mn4 = min(min(b, d), min(f, h));
+    vec3 mx4 = max(max(b, d), max(f, h));
+
+    vec3 hit_min = min(mn4, e) / max(4.0 * mx4, vec3(1e-5));
+    vec3 hit_max = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, vec3(-1e-5));
+    vec3 lobe_rgb = max(-hit_min, hit_max);
+
+    float lobe = max(
+        -FSR_RCAS_LIMIT,
+        min(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), 0.0)
+    ) * exp2(-RCAS_SHARPNESS);
+    lobe *= nz;
+
+    vec3 out_rgb = (lobe * (b + d + f + h) + e) / (1.0 + 4.0 * lobe);
+    return vec4(clamp(out_rgb, 0.0, 1.0), e_rgba.a);
 }

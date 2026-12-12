@@ -80,6 +80,7 @@ pub struct SettingsDrawerState<'a> {
     pub auto_reconnect: bool,
     pub wake_lock_active: bool,
     pub show_telemetry: bool,
+    pub show_fps_counter: bool,
     pub is_recording: bool,
     pub replay_status: &'a ReplayStatus,
     pub clip_save_in_progress: bool,
@@ -851,7 +852,7 @@ fn render_video_card(
 
         // Shader / Upscaling na GPU (libmpv)
         ui.label(
-            RichText::new("Shader / Upscaling (GPU)")
+            RichText::new("Upscaling / Nitidez (GPU)")
                 .size(12.0)
                 .color(with_alpha(palette.text_secondary, alpha)),
         );
@@ -862,10 +863,8 @@ fn render_video_card(
             .show_ui(ui, |ui| {
                 let builtins = [
                     ShaderPreset::Off,
-                    ShaderPreset::CasSharpen,
                     ShaderPreset::FsrUpscale,
-                    ShaderPreset::CrtScanlines,
-                    ShaderPreset::IntegerScaling,
+                    ShaderPreset::CasSharpen,
                 ];
                 for preset in builtins {
                     let is_sel = current_shader == &preset;
@@ -885,6 +884,31 @@ fn render_video_card(
                     }
                 }
             });
+
+        ui.add_space(4.0);
+
+        // Anti-Serrilhado (FXAA 3.11 na GPU — pode ser combinado com FSR ou AMD CAS)
+        ui.horizontal(|ui| {
+            let mut aa_on = state.config.video.anti_aliasing;
+            if ui
+                .checkbox(&mut aa_on, "Anti-Serrilhado (FXAA)")
+                .on_hover_text(
+                    "Suaviza bordas serrilhadas na GPU (FXAA 3.11) em tempo real.\n\
+                     Pode ser usado sozinho ou combinado com FSR 1.0 / AMD CAS.",
+                )
+                .changed()
+            {
+                actions.push(UiAction::SetAntiAliasing(aa_on));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("GPU")
+                        .monospace()
+                        .size(10.5)
+                        .color(with_alpha(palette.text_secondary, alpha)),
+                );
+            });
+        });
 
         ui.add_space(6.0);
 
@@ -1607,6 +1631,28 @@ fn render_extras_card(
         palette,
         alpha,
         |ui| {
+            ui.horizontal(|ui| {
+                let mut fps_on = state.show_fps_counter;
+                if ui
+                    .checkbox(&mut fps_on, "Contador de FPS")
+                    .on_hover_text(
+                        "Exibe uma pílula discreta com o FPS atual no canto superior esquerdo (ocultada automaticamente enquanto o HUD completo F3 estiver aberto)",
+                    )
+                    .changed()
+                {
+                    actions.push(UiAction::SetShowFpsCounter(fps_on));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("Compacto")
+                            .size(11.0)
+                            .color(with_alpha(palette.text_secondary, alpha)),
+                    );
+                });
+            });
+
+            ui.add_space(2.0);
+
             ui.horizontal(|ui| {
                 let mut telemetry_on = state.show_telemetry;
                 if ui.checkbox(&mut telemetry_on, "HUD de Telemetria").changed() {

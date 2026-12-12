@@ -52,8 +52,7 @@ impl ShaderPreset {
         match self {
             Self::CasSharpen => Some("cas_sharpen.glsl"),
             Self::FsrUpscale => Some("fsr_upscale.glsl"),
-            Self::CrtScanlines => Some("crt_scanlines.glsl"),
-            Self::Off | Self::IntegerScaling | Self::Custom(_) => None,
+            Self::Off | Self::CrtScanlines | Self::IntegerScaling | Self::Custom(_) => None,
         }
     }
 
@@ -84,9 +83,8 @@ impl ShaderPreset {
         match self {
             Self::Off => "Desligado".to_string(),
             Self::CasSharpen => "AMD CAS (Nitidez)".to_string(),
-            Self::FsrUpscale => "FSR (Upscale)".to_string(),
-            Self::CrtScanlines => "CRT / Scanlines".to_string(),
-            Self::IntegerScaling => "Integer Scaling (Pixel Art)".to_string(),
+            Self::FsrUpscale => "FSR 1.0 (Upscale + Nitidez)".to_string(),
+            Self::CrtScanlines | Self::IntegerScaling => "Desligado".to_string(),
             Self::Custom(name) => format!("Custom: {name}"),
         }
     }
@@ -94,11 +92,9 @@ impl ShaderPreset {
     /// Rótulo compacto exibido em badges no HUD.
     pub fn short_label(&self) -> String {
         match self {
-            Self::Off => "Off".to_string(),
+            Self::Off | Self::CrtScanlines | Self::IntegerScaling => "Off".to_string(),
             Self::CasSharpen => "CAS".to_string(),
             Self::FsrUpscale => "FSR".to_string(),
-            Self::CrtScanlines => "CRT".to_string(),
-            Self::IntegerScaling => "Integer".to_string(),
             Self::Custom(name) => name
                 .strip_suffix(".glsl")
                 .or_else(|| name.strip_suffix(".GLSL"))
@@ -107,9 +103,11 @@ impl ShaderPreset {
         }
     }
 
-    /// Sanitiza nomes customizados impedindo traversal de diretório ou strings vazias.
+    /// Sanitiza nomes customizados impedindo traversal de diretório ou strings vazias,
+    /// e migra modos legados removidos (`CrtScanlines`, `IntegerScaling`) para `Off`.
     pub fn sanitized(self) -> Self {
         match self {
+            Self::CrtScanlines | Self::IntegerScaling => Self::Off,
             Self::Custom(raw) => {
                 let trimmed = raw.trim();
                 let safe_name = std::path::Path::new(trimmed)
@@ -409,8 +407,10 @@ pub struct VideoConfig {
     pub fps: Option<f32>,
     pub pixel_format: Option<PixelFormat>,
     pub aspect_ratio: AspectRatio,
-    /// Preset de shader / upscaling GPU (`Off`, `CasSharpen`, `FsrUpscale`, `CrtScanlines`, `IntegerScaling`, `Custom`).
+    /// Preset de shader / upscaling GPU (`Off`, `FsrUpscale`, `CasSharpen`, `Custom`).
     pub shader_preset: ShaderPreset,
+    /// Aplica filtro de anti-serrilhado FXAA 3.11 na GPU (pode ser combinado com FSR ou CAS).
+    pub anti_aliasing: bool,
     /// Recorte de bordas (Crop/Overscan) em porcentagem (`0.0..=15.0%`), aplicado via GPU.
     pub overscan_percent: f32,
     /// Desentrelaçamento em tempo real (`Off`, `Bob`, `Yadif`) para sinais 480i/1080i.
@@ -428,6 +428,7 @@ impl Default for VideoConfig {
             pixel_format: None,
             aspect_ratio: AspectRatio::Auto,
             shader_preset: ShaderPreset::Off,
+            anti_aliasing: false,
             overscan_percent: MIN_OVERSCAN_PERCENT,
             deinterlace: DeinterlaceMode::Off,
         }
@@ -445,6 +446,7 @@ impl VideoConfig {
             pixel_format: self.pixel_format,
             aspect_ratio: self.aspect_ratio,
             shader_preset: self.shader_preset.sanitized(),
+            anti_aliasing: self.anti_aliasing,
             overscan_percent: clamp_overscan_percent(self.overscan_percent),
             deinterlace: self.deinterlace,
         }
@@ -638,6 +640,8 @@ pub struct WindowConfig {
     pub prevent_sleep: bool,
     pub auto_reconnect: bool,
     pub show_telemetry: bool,
+    /// Exibe um contador compacto de FPS no canto superior esquerdo (mais discreto que o HUD completo `F3`).
+    pub show_fps_counter: bool,
     /// Mantém o título da janela fixo em `"CrabCapture"` para evitar perda de foco na captura do Discord.
     pub discord_friendly_title: bool,
     /// Verifica silenciosamente novas versões no GitHub Releases ~2s após abrir o aplicativo.
@@ -655,6 +659,7 @@ impl Default for WindowConfig {
             prevent_sleep: true,
             auto_reconnect: true,
             show_telemetry: false,
+            show_fps_counter: false,
             discord_friendly_title: true,
             auto_check_updates: true,
         }
@@ -688,6 +693,7 @@ impl WindowConfig {
             prevent_sleep: self.prevent_sleep,
             auto_reconnect: self.auto_reconnect,
             show_telemetry: self.show_telemetry,
+            show_fps_counter: self.show_fps_counter,
             discord_friendly_title: self.discord_friendly_title,
             auto_check_updates: self.auto_check_updates,
         }
@@ -707,6 +713,7 @@ struct RawWindowConfig {
     prevent_sleep: bool,
     auto_reconnect: bool,
     show_telemetry: bool,
+    show_fps_counter: bool,
     discord_friendly_title: bool,
     auto_check_updates: bool,
 }
@@ -724,6 +731,7 @@ impl Default for RawWindowConfig {
             prevent_sleep: defaults.prevent_sleep,
             auto_reconnect: defaults.auto_reconnect,
             show_telemetry: defaults.show_telemetry,
+            show_fps_counter: defaults.show_fps_counter,
             discord_friendly_title: defaults.discord_friendly_title,
             auto_check_updates: defaults.auto_check_updates,
         }
@@ -756,6 +764,7 @@ impl<'de> Deserialize<'de> for WindowConfig {
             prevent_sleep: raw.prevent_sleep,
             auto_reconnect: raw.auto_reconnect,
             show_telemetry: raw.show_telemetry,
+            show_fps_counter: raw.show_fps_counter,
             discord_friendly_title: raw.discord_friendly_title,
             auto_check_updates: raw.auto_check_updates,
         })
@@ -1010,7 +1019,7 @@ mod tests {
         switch_profile.video.overscan_percent = 2.5;
         switch_profile.audio.volume = 0.85;
 
-        // Perfil 2: muda resolução (480p) + CRT + 4:3
+        // Perfil 2: muda resolução (480p) + FSR + FXAA + 4:3
         let mut ps2_profile = ConsoleProfile {
             name: "PS2 Retrô".to_string(),
             video: cfg.video.clone(),
@@ -1020,7 +1029,8 @@ mod tests {
         ps2_profile.video.width = Some(720);
         ps2_profile.video.height = Some(480);
         ps2_profile.video.aspect_ratio = AspectRatio::Ratio4x3;
-        ps2_profile.video.shader_preset = ShaderPreset::CrtScanlines;
+        ps2_profile.video.shader_preset = ShaderPreset::FsrUpscale;
+        ps2_profile.video.anti_aliasing = true;
         ps2_profile.video.overscan_percent = 5.0;
 
         cfg.upsert_profile(switch_profile.clone());
@@ -1065,7 +1075,12 @@ mod tests {
         assert_eq!(cfg.video.width, Some(720));
         assert_eq!(cfg.video.height, Some(480));
         assert_eq!(cfg.video.aspect_ratio, AspectRatio::Ratio4x3);
-        assert_eq!(cfg.video.shader_preset, ShaderPreset::CrtScanlines);
+        assert_eq!(cfg.video.shader_preset, ShaderPreset::FsrUpscale);
+        assert!(cfg.video.anti_aliasing);
+
+        // Modos legados removidos (CRT / IntegerScaling) migram com segurança para Off
+        assert_eq!(ShaderPreset::CrtScanlines.sanitized(), ShaderPreset::Off);
+        assert_eq!(ShaderPreset::IntegerScaling.sanitized(), ShaderPreset::Off);
 
         // Deletar perfil ativo limpa active_profile
         assert!(cfg.delete_profile("PS2 Retrô"));

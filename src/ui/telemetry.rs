@@ -494,6 +494,95 @@ pub fn render_replay_badge(
         });
 }
 
+/// Seleciona o FPS efetivo do stream (`estimated_fps` prioritário, com fallback para `container_fps`).
+pub fn resolve_effective_fps(estimated_fps: f64, container_fps: f64) -> Option<f64> {
+    if estimated_fps.is_finite() && estimated_fps > 0.1 {
+        Some(estimated_fps)
+    } else if container_fps.is_finite() && container_fps > 0.1 {
+        Some(container_fps)
+    } else {
+        None
+    }
+}
+
+/// Formata o texto compacto do contador de FPS (ex.: `"60 FPS"`, ou `"— FPS"` sem sinal).
+pub fn format_fps_counter_text(estimated_fps: f64, container_fps: f64) -> String {
+    match resolve_effective_fps(estimated_fps, container_fps) {
+        Some(fps) => format!("{:.0} FPS", fps.round().max(0.0)),
+        None => "— FPS".to_string(),
+    }
+}
+
+/// Renderiza um contador compacto de FPS no canto superior esquerdo (não-interativo).
+///
+/// Usa fonte monoespaçada para evitar trepidação horizontal dos dígitos e acompanha o
+/// deslocamento vertical suave quando o HUD do `Tab` está aberto.
+pub fn render_fps_counter(
+    ctx: &egui::Context,
+    palette: &UiPalette,
+    video: &VideoTelemetrySnapshot,
+    overlay_progress: f32,
+) {
+    let eased_overlay = ease_out_cubic(overlay_progress);
+    let y_offset = DRAWER_MARGIN + eased_overlay * 58.0;
+
+    let effective_fps = resolve_effective_fps(video.estimated_fps, video.container_fps);
+    let label = format_fps_counter_text(video.estimated_fps, video.container_fps);
+
+    let (dot_color, text_color) = match effective_fps {
+        Some(fps) => {
+            let target = if video.container_fps.is_finite() && video.container_fps >= 20.0 {
+                video.container_fps
+            } else {
+                60.0
+            };
+            if fps >= target * 0.92 {
+                (palette.success, palette.text_primary)
+            } else if fps >= target * 0.70 {
+                (palette.warning, palette.warning)
+            } else {
+                (palette.accent_crab, palette.accent_crab)
+            }
+        }
+        None => (palette.text_secondary, palette.text_secondary),
+    };
+
+    let frame = Frame::none()
+        .fill(with_alpha(palette.hud_bg, 0.88))
+        .stroke(Stroke::new(1.0_f32, with_alpha(palette.border_strong, 0.85)))
+        .rounding(Rounding::same(RADIUS_PILL))
+        .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+        .shadow(egui::epaint::Shadow {
+            offset: Vec2::new(0.0, 4.0),
+            blur: 12.0,
+            spread: 0.0,
+            color: with_alpha(palette.shadow, 0.55),
+        });
+
+    egui::Area::new(egui::Id::new("capture_viewer_fps_counter"))
+        .order(Order::Foreground)
+        .anchor(egui::Align2::LEFT_TOP, Vec2::new(DRAWER_MARGIN, y_offset))
+        .interactable(false)
+        .show(ctx, |ui| {
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 3.5, with_alpha(dot_color, 0.95));
+                    ui.label(
+                        RichText::new(label)
+                            .monospace()
+                            .strong()
+                            .size(12.0)
+                            .color(text_color),
+                    );
+                });
+            });
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,5 +601,13 @@ mod tests {
         assert_eq!(format_rec_duration(75), "01:15");
         assert_eq!(format_rec_duration(3_599), "59:59");
         assert_eq!(format_rec_duration(3_661), "01:01:01");
+    }
+
+    #[test]
+    fn format_fps_counter_prefers_estimated_falls_back_to_container_and_handles_idle() {
+        assert_eq!(format_fps_counter_text(59.94, 60.0), "60 FPS");
+        assert_eq!(format_fps_counter_text(0.0, 30.0), "30 FPS");
+        assert_eq!(format_fps_counter_text(0.0, 0.0), "— FPS");
+        assert_eq!(format_fps_counter_text(f64::NAN, 59.9), "60 FPS");
     }
 }

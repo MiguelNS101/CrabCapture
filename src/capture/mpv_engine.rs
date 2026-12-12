@@ -23,17 +23,21 @@ use std::time::Instant;
 
 const SHADER_CAS_SHARPEN: &str = include_str!("../../shaders/cas_sharpen.glsl");
 const SHADER_FSR_UPSCALE: &str = include_str!("../../shaders/fsr_upscale.glsl");
-const SHADER_CRT_SCANLINES: &str = include_str!("../../shaders/crt_scanlines.glsl");
+const SHADER_FXAA_ANTIALIAS: &str = include_str!("../../shaders/fxaa_antialias.glsl");
+
+const FXAA_SHADER_FILENAME: &str = "fxaa_antialias.glsl";
 
 const BUILT_IN_SHADER_FILES: &[(&str, &str)] = &[
     ("cas_sharpen.glsl", SHADER_CAS_SHARPEN),
     ("fsr_upscale.glsl", SHADER_FSR_UPSCALE),
-    ("crt_scanlines.glsl", SHADER_CRT_SCANLINES),
+    (FXAA_SHADER_FILENAME, SHADER_FXAA_ANTIALIAS),
 ];
 
+/// Arquivos embutidos (incluindo `crt_scanlines.glsl` legado) ignorados na listagem de shaders customizados.
 const BUILT_IN_SHADERS: &[&str] = &[
     "cas_sharpen.glsl",
     "fsr_upscale.glsl",
+    FXAA_SHADER_FILENAME,
     "crt_scanlines.glsl",
 ];
 
@@ -169,8 +173,9 @@ pub fn overscan_percent_to_mpv_zoom(pct: f32) -> f64 {
     (1.0_f64 / visible_ratio).log2()
 }
 
-/// Garante que os 3 shaders embutidos (`cas_sharpen`, `fsr_upscale`, `crt_scanlines`) estejam
-/// extraídos em `%LOCALAPPDATA%\capture-viewer\shaders\` sem sobrescrever arquivos existentes.
+/// Garante que os shaders embutidos (`cas_sharpen`, `fsr_upscale`, `fxaa_antialias`) estejam
+/// extraídos e atualizados em `%LOCALAPPDATA%\capture-viewer\shaders\`, sem nunca tocar em
+/// arquivos `.glsl` customizados do usuário.
 pub fn ensure_builtin_shaders_extracted() -> Result<PathBuf> {
     let dir = managed_shaders_dir();
     std::fs::create_dir_all(&dir).with_context(|| {
@@ -182,11 +187,15 @@ pub fn ensure_builtin_shaders_extracted() -> Result<PathBuf> {
 
     for &(filename, contents) in BUILT_IN_SHADER_FILES {
         let target = dir.join(filename);
-        if !target.is_file() {
+        let needs_write = match std::fs::read_to_string(&target) {
+            Ok(existing) => existing != contents,
+            Err(_) => true,
+        };
+        if needs_write {
             std::fs::write(&target, contents).with_context(|| {
                 format!("falha ao extrair shader embutido '{}'", target.display())
             })?;
-            tracing::debug!(path = %target.display(), "Shader embutido extraído.");
+            tracing::debug!(path = %target.display(), "Shader embutido extraído/atualizado.");
         }
     }
 
@@ -1026,12 +1035,18 @@ impl MpvEngine {
         Ok(())
     }
 
-    /// Aplica em tempo real o preset de shader GLSL / upscaling na GPU sem reiniciar o stream.
+    /// Aplica em tempo real a cadeia de pós-processamento GPU (`FXAA` + preset de shader/upscaling)
+    /// sem reiniciar o stream.
     ///
     /// Sempre usa o comando `change-list` do `libmpv` para evitar problemas com caminhos Windows
-    /// contendo `:` (ex.: `C:\...`). Se um `.glsl` não for encontrado em disco, registra `WARN`
-    /// e degrada com segurança para `Off` sem panic.
-    pub fn set_shader_preset(&mut self, preset: &ShaderPreset) -> Result<()> {
+    /// contendo `:` (ex.: `C:\...`). Quando `anti_aliasing == true`, o `fxaa_antialias.glsl` é
+    /// encadeado **antes** do upscaler/nitidez (`FSR 1.0` ou `AMD CAS`) para suavizar serrilhados
+    /// na resolução nativa antes de realçar detalhes.
+    pub fn set_post_processing(
+        &mut self,
+        preset: &ShaderPreset,
+        anti_aliasing: bool,
+    ) -> Result<()> {
         let mpv = self
             .mpv
             .as_ref()
@@ -1041,19 +1056,7 @@ impl MpvEngine {
         mpv.command("change-list", &["glsl-shaders", "clr", ""])
             .map_err(|err| anyhow!("falha ao limpar glsl-shaders: {err}"))?;
 
-        if preset.is_integer_scaling() {
-            mpv.set_property("scale", "nearest")
-                .map_err(|err| anyhow!("falha ao definir scale=nearest: {err}"))?;
-            mpv.set_property("cscale", "nearest")
-                .map_err(|err| anyhow!("falha ao definir cscale=nearest: {err}"))?;
-            mpv.set_property("dscale", "nearest")
-                .map_err(|err| anyhow!("falha ao definir dscale=nearest: {err}"))?;
-            self.integer_scaling_active = true;
-            tracing::info!("Shader preset aplicado: Integer Scaling (nearest).");
-            return Ok(());
-        }
-
-        // Restaura escaladores suaves padrão para todos os demais modos
+        // Mantém escaladores suaves padrão na GPU
         mpv.set_property("scale", "spline36")
             .map_err(|err| anyhow!("falha ao definir scale=spline36: {err}"))?;
         mpv.set_property("cscale", "bilinear")
@@ -1062,41 +1065,54 @@ impl MpvEngine {
             .map_err(|err| anyhow!("falha ao definir dscale=mitchell: {err}"))?;
         self.integer_scaling_active = false;
 
-        let Some(filename) = preset.shader_filename() else {
-            tracing::info!("Shader preset aplicado: Off.");
-            return Ok(());
-        };
+        let clean_preset = preset.clone().sanitized();
+        let mut requested_files: Vec<&str> = Vec::with_capacity(2);
+        if anti_aliasing {
+            requested_files.push(FXAA_SHADER_FILENAME);
+        }
+        if let Some(filename) = clean_preset.shader_filename() {
+            requested_files.push(filename);
+        }
 
-        let Some(shaders_dir) = resolve_shaders_dir() else {
-            tracing::warn!(
-                shader = %filename,
-                "Pasta shaders/ não encontrada; mantendo pós-processamento desligado (Off)."
-            );
-            return Ok(());
-        };
-
-        let shader_path = shaders_dir.join(filename);
-        if !shader_path.is_file() {
-            tracing::warn!(
-                path = %shader_path.display(),
-                "Arquivo de shader GLSL ausente; mantendo pós-processamento desligado (Off)."
-            );
+        if requested_files.is_empty() {
+            tracing::info!("Pós-processamento GPU aplicado: Desligado.");
             return Ok(());
         }
 
-        let normalized_path = shader_path.to_string_lossy().replace('\\', "/");
-        mpv.command("change-list", &["glsl-shaders", "set", &normalized_path])
-            .map_err(|err| {
-                anyhow!(
-                    "falha ao carregar shader GLSL '{}': {err}",
-                    shader_path.display()
-                )
-            })?;
+        let Some(shaders_dir) = resolve_shaders_dir() else {
+            tracing::warn!(
+                shaders = ?requested_files,
+                "Pasta shaders/ não encontrada; mantendo pós-processamento desligado."
+            );
+            return Ok(());
+        };
+
+        let mut applied_paths: Vec<String> = Vec::with_capacity(requested_files.len());
+        for filename in requested_files {
+            let shader_path = shaders_dir.join(filename);
+            if !shader_path.is_file() {
+                tracing::warn!(
+                    path = %shader_path.display(),
+                    "Arquivo de shader GLSL ausente; pulando shader na cadeia GPU."
+                );
+                continue;
+            }
+            let normalized_path = shader_path.to_string_lossy().replace('\\', "/");
+            mpv.command("change-list", &["glsl-shaders", "append", &normalized_path])
+                .map_err(|err| {
+                    anyhow!(
+                        "falha ao carregar shader GLSL '{}': {err}",
+                        shader_path.display()
+                    )
+                })?;
+            applied_paths.push(normalized_path);
+        }
 
         tracing::info!(
-            preset = ?preset,
-            path = %normalized_path,
-            "Shader GLSL aplicado em tempo real na GPU."
+            preset = ?clean_preset,
+            anti_aliasing,
+            shaders = ?applied_paths,
+            "Cadeia de shaders GLSL aplicada em tempo real na GPU."
         );
         Ok(())
     }
